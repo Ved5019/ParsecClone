@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenShare Meeting</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#0b1020;color:#fff;font-family:Arial,sans-serif}
+header{padding:17px 25px;background:#151e33;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #293653}
+.logo{color:#8294ff;font-size:22px;font-weight:bold} main{max-width:1200px;margin:25px auto;padding:15px}
+.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+button{border:0;border-radius:8px;padding:12px 17px;color:white;background:#7286ff;font-weight:bold;cursor:pointer}
+button.stop{background:#e64d64}button:disabled{opacity:.4;cursor:not-allowed}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:18px;margin-top:20px}
+#videos{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-content:start}
+.tile{background:#151e33;border:1px solid #293653;border-radius:12px;overflow:hidden;min-width:0}
+.tile video{width:100%;min-height:170px;aspect-ratio:16/9;object-fit:contain;background:#050812;display:block}
+.tile .name{padding:12px;font-size:14px}.waiting{color:#8d9ab4;min-height:170px;display:flex;justify-content:center;align-items:center;text-align:center;padding:15px}
+.chat{background:#151e33;border:1px solid #293653;border-radius:12px;padding:15px;display:flex;flex-direction:column;min-height:430px;max-height:580px}
+#messages{flex:1;overflow-y:auto;min-height:280px;font-size:14px}.msg{padding:9px;background:#202d47;border-radius:8px;margin:8px 0;overflow-wrap:anywhere}
+.msg strong{color:#9eacff}.chat-form{display:flex;gap:6px}.chat-form input{width:100%;min-width:0;padding:11px;background:#0b1020;color:white;border:1px solid #35415d;border-radius:7px}
+#status{color:#aab5cd;margin:15px 0}
+@media(max-width:750px){.layout{grid-template-columns:1fr}#videos{grid-template-columns:1fr}.chat{min-height:350px}}
+</style>
+</head>
+<body>
+<header><div class="logo">◉ ScreenShare</div><div>Room: {{ room }}</div></header>
+<main>
+  <div class="top">
+    <div><h2>Private Meeting</h2><p id="status">Connecting...</p></div>
+    <div><button id="shareBtn" disabled>🖥️ Share Screen</button> <button id="stopBtn" class="stop" disabled>Stop Sharing</button></div>
+  </div>
+  <div class="layout">
+    <section><h3>Participants and screens</h3><div id="videos"></div></section>
+    <section class="chat">
+      <h3>💬 Live Chat</h3><div id="messages"></div>
+      <form class="chat-form" id="chatForm">
+        <input id="chatInput" maxlength="1000" placeholder="Write a message..." autocomplete="off">
+        <button type="submit">Send</button>
+      </form>
+    </section>
+  </div>
+</main>
+<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<script>
+const ROOM = {{ room | tojson }};
+const MODE = {{ mode | tojson }};
+const socket = io();
+const videos = document.getElementById("videos");
+const statusText = document.getElementById("status");
+const shareBtn = document.getElementById("shareBtn");
+const stopBtn = document.getElementById("stopBtn");
+const messages = document.getElementById("messages");
+let myId = null, screenStream = null;
+const peers = {}, pendingCandidates = {}, participants = {};
+const config = {iceServers:[{urls:"stun:stun.l.google.com:19302"}]};
+
+function setStatus(text){statusText.textContent=text;}
+function addMessage(name,message){
+  const div=document.createElement("div");div.className="msg";
+  const author=document.createElement("strong");author.textContent=name+": ";
+  const content=document.createElement("span");content.textContent=message;
+  div.append(author,content);messages.appendChild(div);messages.scrollTop=messages.scrollHeight;
+}
+function createTile(id,name){
+  if(document.getElementById("tile-"+id))return;
+  const tile=document.createElement("div");tile.className="tile";tile.id="tile-"+id;
+  const video=document.createElement("video");video.autoplay=true;video.playsInline=true;video.muted=(id===myId);
+  const waiting=document.createElement("div");waiting.className="waiting";waiting.textContent="Waiting for screen sharing...";
+  const label=document.createElement("div");label.className="name";label.textContent=name+(id===myId?" (You)":"");
+  tile.append(video,waiting,label);videos.appendChild(tile);
+}
+function showScreen(id,stream){
+  const tile=document.getElementById("tile-"+id);if(!tile)return;
+  const video=tile.querySelector("video"),waiting=tile.querySelector(".waiting");
+  video.srcObject=stream;video.style.display="block";waiting.style.display="none";video.play().catch(()=>{});
+}
+function hideScreen(id){
+  const tile=document.getElementById("tile-"+id);if(!tile)return;
+  const video=tile.querySelector("video"),waiting=tile.querySelector(".waiting");
+  video.srcObject=null;video.style.display="block";waiting.style.display="flex";
+}
+function sendSignal(target,signal){socket.emit("signal",{room:ROOM,target,signal});}
+function ensurePeer(id){
+  if(peers[id])return peers[id];
+  const pc=new RTCPeerConnection(config);peers[id]=pc;pendingCandidates[id]=[];
+  const transceiver=pc.addTransceiver("video",{direction:"sendrecv"});
+  pc._screenSender=transceiver.sender;pc._remoteStream=new MediaStream();
+  pc.ontrack=event=>{
+    if(!pc._remoteStream.getTracks().some(track=>track.id===event.track.id))pc._remoteStream.addTrack(event.track);
+    showScreen(id,pc._remoteStream);
+    event.track.onunmute=()=>showScreen(id,pc._remoteStream);
+    event.track.onmute=()=>hideScreen(id);
+  };
+  pc.onicecandidate=event=>{if(event.candidate)sendSignal(id,{type:"candidate",candidate:event.candidate});};
+  pc.onconnectionstatechange=()=>{if(pc.connectionState==="failed")setStatus("A peer connection failed. Check network settings.");};
+  return pc;
+}
+async function flushCandidates(id,pc){
+  const queue=pendingCandidates[id]||[];pendingCandidates[id]=[];
+  for(const candidate of queue){try{await pc.addIceCandidate(candidate);}catch(e){console.warn(e);}}
+}
+async function createOffer(id){
+  const pc=ensurePeer(id);if(pc.signalingState!=="stable")return;
+  const offer=await pc.createOffer();await pc.setLocalDescription(offer);
+  sendSignal(id,{type:"offer",offer});
+}
+function removeParticipant(id){
+  const pc=peers[id];if(pc){pc.close();delete peers[id];delete pendingCandidates[id];}
+  delete participants[id];const tile=document.getElementById("tile-"+id);if(tile)tile.remove();
+}
+socket.on("connect",()=>{
+  setStatus("Connected to meeting server.");
+  const name=MODE==="host"?"Host":(prompt("Your name (optional):","Guest")||"Guest").trim().slice(0,25)||"Guest";
+  socket.emit("join-room",{room:ROOM,host:MODE==="host",name});
+});
+socket.on("room-joined",data=>{
+  myId=data.self;createTile(myId,data.name);
+  for(const person of data.participants){
+    participants[person.id]=person.name;createTile(person.id,person.name);
+    if(myId<person.id)createOffer(person.id).catch(console.error);else ensurePeer(person.id);
+  }
+  shareBtn.disabled=false;setStatus("Meeting connected. "+(data.participants.length+1)+"/3 participants.");
+});
+socket.on("participant-joined",data=>{
+  participants[data.id]=data.name;createTile(data.id,data.name);
+  if(myId<data.id)createOffer(data.id).catch(console.error);else ensurePeer(data.id);
+  setStatus("A participant joined the meeting.");
+});
+socket.on("signal",async data=>{
+  const id=data.sender,msg=data.signal;try{
+    const pc=ensurePeer(id);
+    if(msg.type==="offer"){
+      if(pc.signalingState!=="stable")return;
+      await pc.setRemoteDescription(msg.offer);await flushCandidates(id,pc);
+      const answer=await pc.createAnswer();await pc.setLocalDescription(answer);
+      sendSignal(id,{type:"answer",answer});
+    }else if(msg.type==="answer"){
+      if(pc.signalingState!=="have-local-offer")return;
+      await pc.setRemoteDescription(msg.answer);await flushCandidates(id,pc);
+    }else if(msg.type==="candidate"){
+      if(pc.remoteDescription)await pc.addIceCandidate(msg.candidate);
+      else pendingCandidates[id].push(msg.candidate);
+    }
+  }catch(error){console.error("WebRTC signaling error:",error);setStatus("Connection error. Please refresh the room.");}
+});
+shareBtn.onclick=async()=>{
+  try{
+    screenStream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:20},audio:false});
+    showScreen(myId,screenStream);
+    for(const id of Object.keys(peers))await peers[id]._screenSender.replaceTrack(screenStream.getVideoTracks()[0]);
+    shareBtn.disabled=true;stopBtn.disabled=false;setStatus("Your screen is being shared.");
+    screenStream.getVideoTracks()[0].onended=stopSharing;
+  }catch(error){setStatus("Screen sharing cancelled or unavailable.");}
+};
+async function stopSharing(){
+  if(!screenStream)return;const oldStream=screenStream;screenStream=null;
+  for(const id of Object.keys(peers)){try{await peers[id]._screenSender.replaceTrack(null);}catch(e){}}
+  oldStream.getTracks().forEach(track=>track.stop());hideScreen(myId);
+  socket.emit("screen-stopped",{room:ROOM});shareBtn.disabled=false;stopBtn.disabled=true;setStatus("Screen sharing stopped.");
+}
+stopBtn.onclick=stopSharing;
+socket.on("screen-stopped",data=>hideScreen(data.id));
+document.getElementById("chatForm").onsubmit=event=>{
+  event.preventDefault();const input=document.getElementById("chatInput"),message=input.value.trim();
+  if(!message)return;socket.emit("chat-message",{room:ROOM,message});input.value="";
+};
+socket.on("chat-message",data=>addMessage(data.name,data.message));
+socket.on("participant-left",data=>{removeParticipant(data.id);setStatus("A participant left the meeting.");});
+socket.on("host-disconnected",()=>{
+  setStatus("Host left. Meeting ended.");shareBtn.disabled=true;stopBtn.disabled=true;
+  Object.keys(peers).forEach(removeParticipant);
+});
+socket.on("error-message",message=>{setStatus(message);shareBtn.disabled=true;});
+socket.on("disconnect",()=>{setStatus("Disconnected from server.");shareBtn.disabled=true;stopBtn.disabled=true;});
+window.addEventListener("beforeunload",()=>{if(screenStream)screenStream.getTracks().forEach(track=>track.stop());});
+</script>
+</body>
+</html>
